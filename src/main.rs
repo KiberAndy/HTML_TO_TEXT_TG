@@ -1224,17 +1224,24 @@ mod platform {
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const ERROR_PIPE_BUSY: u32 = 231;
-    const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+    const INFINITE: u32 = 0xFFFF_FFFF;
 
-    const MUTEX_NAME: &str = "Local\\tg_html2txt_shell_batch_v1";
-    const PIPE_NAME: &str = "\\\\.\\pipe\\tg_html2txt_shell_batch_v1";
-    const BATCH_IDLE_MS: u64 = 450;
+    const MUTEX_NAME: &str = "Local\\tg_html2txt_shell_batch_v2";
+    const PIPE_NAME: &str = "\\\\.\\pipe\\tg_html2txt_shell_batch_v2";
+    const BATCH_IDLE_MS: u64 = 1500;
+    const ACK_OK: u8 = b'K';
+    const ACK_RETRY: u8 = b'R';
 
     const VERB_KEYS: [&str; 2] = [
         "Software\\Classes\\SystemFileAssociations\\.html\\shell\\tg_html2txt",
@@ -1291,6 +1298,8 @@ mod platform {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateMutexW(sec: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+        fn ReleaseMutex(handle: isize) -> i32;
         fn GetLastError() -> u32;
         fn CloseHandle(handle: isize) -> i32;
         fn CreateNamedPipeW(
@@ -1347,6 +1356,25 @@ mod platform {
         }
     }
 
+    struct MutexLockGuard {
+        handle: isize,
+        owned: bool,
+    }
+    impl Drop for MutexLockGuard {
+        fn drop(&mut self) {
+            if self.owned {
+                unsafe {
+                    ReleaseMutex(self.handle);
+                }
+            }
+            if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
     struct RegKeyGuard(isize);
     impl Drop for RegKeyGuard {
         fn drop(&mut self) {
@@ -1377,7 +1405,8 @@ mod platform {
     fn ask_yes_no(msg: &str) -> bool {
         let text = to_wide(msg);
         let title = to_wide("tg_html2txt — Настройка контекстного меню");
-        let res = unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
+        let res =
+            unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
         res == IDYES
     }
 
@@ -1419,7 +1448,9 @@ mod platform {
             )
         };
         if rc != ERROR_SUCCESS {
-            return Err(format!("Не удалось открыть/создать ключ реестра {subkey} (код {rc})."));
+            return Err(format!(
+                "Не удалось открыть/создать ключ реестра {subkey} (код {rc})."
+            ));
         }
         Ok(RegKeyGuard(hkey))
     }
@@ -1427,7 +1458,8 @@ mod platform {
     fn is_menu_installed() -> bool {
         let sub_w = to_wide(VERB_KEYS[0]);
         let mut hkey: isize = 0;
-        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc == ERROR_SUCCESS {
             let _guard = RegKeyGuard(hkey);
             true
@@ -1454,7 +1486,9 @@ mod platform {
             )
         };
         if rc != ERROR_SUCCESS {
-            return Err(format!("Не удалось открыть настройки Explorer (код {rc})."));
+            return Err(format!(
+                "Не удалось открыть настройки Explorer (код {rc})."
+            ));
         }
         let _guard = RegKeyGuard(hkey);
 
@@ -1485,7 +1519,9 @@ mod platform {
                 )
             };
             if src != ERROR_SUCCESS {
-                return Err(format!("Не удалось обновить MultipleInvokePromptMinimum (код {src})."));
+                return Err(format!(
+                    "Не удалось обновить MultipleInvokePromptMinimum (код {src})."
+                ));
             }
         }
         Ok(())
@@ -1543,20 +1579,72 @@ mod platform {
         Ok(())
     }
 
-    fn send_paths_to_existing_pipe(paths: &[PathBuf]) -> bool {
+    fn write_all_pipe(handle: isize, data: &[u8]) -> bool {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    data[offset..].as_ptr(),
+                    (data.len() - offset) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                return false;
+            }
+            offset += written as usize;
+        }
+        unsafe {
+            FlushFileBuffers(handle);
+        }
+        true
+    }
+
+    fn read_exact_pipe(handle: isize, buf: &mut [u8]) -> bool {
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let mut read: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf[offset..].as_mut_ptr(),
+                    (buf.len() - offset) as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                return false;
+            }
+            offset += read as usize;
+        }
+        true
+    }
+
+    enum SendOutcome {
+        Accepted,
+        RetryLater,
+        NoServer,
+    }
+
+    fn send_paths_to_existing_pipe(paths: &[PathBuf]) -> SendOutcome {
         let pipe_w = to_wide(PIPE_NAME);
         let mut payload = String::new();
         for p in paths {
             payload.push_str(&p.to_string_lossy());
             payload.push('\n');
         }
-        let bytes = payload.as_bytes();
+        let body = payload.as_bytes();
+        let len_bytes = (body.len() as u32).to_le_bytes();
 
         for _ in 0..80 {
             let handle = unsafe {
                 CreateFileW(
                     pipe_w.as_ptr(),
-                    GENERIC_WRITE,
+                    GENERIC_READ | GENERIC_WRITE,
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
@@ -1566,20 +1654,18 @@ mod platform {
             };
             if handle != INVALID_HANDLE_VALUE {
                 let _guard = HandleGuard(handle);
-                let mut written: u32 = 0;
-                let ok = unsafe {
-                    WriteFile(
-                        handle,
-                        bytes.as_ptr(),
-                        bytes.len() as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    )
-                };
-                unsafe {
-                    FlushFileBuffers(handle);
+                if !write_all_pipe(handle, &len_bytes) || !write_all_pipe(handle, body) {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
-                return ok != 0 && written as usize == bytes.len();
+                let mut ack = [0u8; 1];
+                if read_exact_pipe(handle, &mut ack) {
+                    if ack[0] == ACK_OK {
+                        return SendOutcome::Accepted;
+                    }
+                    return SendOutcome::RetryLater;
+                }
+                return SendOutcome::RetryLater;
             }
 
             let err = unsafe { GetLastError() };
@@ -1588,38 +1674,10 @@ mod platform {
                     WaitNamedPipeW(pipe_w.as_ptr(), 150);
                 }
             } else {
-                thread::sleep(Duration::from_millis(15));
+                return SendOutcome::NoServer;
             }
         }
-        false
-    }
-
-    fn read_pipe_lines(pipe: isize, tx: &mpsc::Sender<PathBuf>) {
-        let mut buf = [0u8; 4096];
-        let mut acc = Vec::new();
-        loop {
-            let mut read: u32 = 0;
-            let ok = unsafe {
-                ReadFile(
-                    pipe,
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut read,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || read == 0 {
-                break;
-            }
-            acc.extend_from_slice(&buf[..read as usize]);
-        }
-        let text = String::from_utf8_lossy(&acc);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                let _ = tx.send(PathBuf::from(trimmed));
-            }
-        }
+        SendOutcome::RetryLater
     }
 
     fn wake_pipe_server() {
@@ -1627,7 +1685,7 @@ mod platform {
         let handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
-                GENERIC_WRITE,
+                GENERIC_READ | GENERIC_WRITE,
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -1637,71 +1695,142 @@ mod platform {
         };
         if handle != INVALID_HANDLE_VALUE {
             let _guard = HandleGuard(handle);
+            let zero = 0u32.to_le_bytes();
+            let _ = write_all_pipe(handle, &zero);
+            let mut ack = [0u8; 1];
+            let _ = read_exact_pipe(handle, &mut ack);
         }
     }
 
     /// Собирает файлы от всех параллельно запущенных Explorer-процессов в одну пачку.
+    /// Гарантия без потерь: клиент ждёт явный ACK ('K') от лидера;
+    /// при переходе лидера к записи клиент получает 'R', ждёт освобождения мьютекса
+    /// и не теряет свои файлы.
     pub fn run_shell_batch(initial_files: Vec<PathBuf>) -> Result<(), String> {
         let mutex_w = to_wide(MUTEX_NAME);
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr()) };
-        if mutex == 0 {
-            return convert_and_write(&initial_files, None);
-        }
-        let _mutex_guard = HandleGuard(mutex);
 
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            if send_paths_to_existing_pipe(&initial_files) {
-                return Ok(());
+        loop {
+            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr()) };
+            if mutex == 0 {
+                return convert_and_write(&initial_files, None);
             }
-            // Fallback: если основной процесс уже завершил приём, обрабатываем сами
-            return convert_and_write(&initial_files, None);
-        }
 
-        let (tx, rx) = mpsc::channel::<PathBuf>();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-
-        let listener = thread::spawn(move || {
-            let pipe_w = to_wide(PIPE_NAME);
-            while !stop_flag.load(AtomicOrdering::Relaxed) {
-                let pipe = unsafe {
-                    CreateNamedPipeW(
-                        pipe_w.as_ptr(),
-                        PIPE_ACCESS_INBOUND,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        PIPE_UNLIMITED_INSTANCES,
-                        0,
-                        64 * 1024,
-                        0,
-                        std::ptr::null(),
-                    )
-                };
-                if pipe == INVALID_HANDLE_VALUE {
-                    break;
-                }
-                let _pipe_guard = HandleGuard(pipe);
-                let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
-                    || unsafe { GetLastError() } == 535; // ERROR_PIPE_CONNECTED
-                if connected && !stop_flag.load(AtomicOrdering::Relaxed) {
-                    read_pipe_lines(pipe, &tx);
-                }
+            let wait = unsafe { WaitForSingleObject(mutex, 0) };
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
                 unsafe {
-                    DisconnectNamedPipe(pipe);
+                    CloseHandle(mutex);
+                }
+                match send_paths_to_existing_pipe(&initial_files) {
+                    SendOutcome::Accepted => return Ok(()),
+                    SendOutcome::RetryLater | SendOutcome::NoServer => {
+                        // Лидер уже перешёл к записи или завершается — ждём мьютекс
+                        let wait_mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr()) };
+                        if wait_mutex != 0 {
+                            let w2 = unsafe { WaitForSingleObject(wait_mutex, INFINITE) };
+                            if w2 == WAIT_OBJECT_0 || w2 == WAIT_ABANDONED {
+                                unsafe {
+                                    ReleaseMutex(wait_mutex);
+                                }
+                            }
+                            unsafe {
+                                CloseHandle(wait_mutex);
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
-        });
 
-        let mut all_files = initial_files;
-        while let Ok(path) = rx.recv_timeout(Duration::from_millis(BATCH_IDLE_MS)) {
-            all_files.push(path);
+            let _mutex_guard = MutexLockGuard {
+                handle: mutex,
+                owned: true,
+            };
+
+            let pipe_w = to_wide(PIPE_NAME);
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    4096,
+                    64 * 1024,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                return convert_and_write(&initial_files, None);
+            }
+
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let accepting = Arc::new(AtomicBool::new(true));
+            let accepting_srv = Arc::clone(&accepting);
+
+            let listener = thread::spawn(move || {
+                let _pipe_guard = HandleGuard(pipe);
+                loop {
+                    let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
+                        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    if !connected {
+                        break;
+                    }
+
+                    let mut len_buf = [0u8; 4];
+                    if read_exact_pipe(pipe, &mut len_buf) {
+                        let len = u32::from_le_bytes(len_buf) as usize;
+                        if len == 0 {
+                            let _ = write_all_pipe(pipe, &[ACK_RETRY]);
+                            unsafe {
+                                DisconnectNamedPipe(pipe);
+                            }
+                            if !accepting_srv.load(AtomicOrdering::SeqCst) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if len <= 4 * 1024 * 1024 {
+                            let mut data = vec![0u8; len];
+                            if read_exact_pipe(pipe, &mut data) {
+                                if accepting_srv.load(AtomicOrdering::SeqCst) {
+                                    let text = String::from_utf8_lossy(&data);
+                                    for line in text.lines() {
+                                        let trimmed = line.trim();
+                                        if !trimmed.is_empty() {
+                                            let _ = tx.send(PathBuf::from(trimmed));
+                                        }
+                                    }
+                                    let _ = write_all_pipe(pipe, &[ACK_OK]);
+                                } else {
+                                    let _ = write_all_pipe(pipe, &[ACK_RETRY]);
+                                }
+                            }
+                        }
+                    }
+
+                    unsafe {
+                        DisconnectNamedPipe(pipe);
+                    }
+                    if !accepting_srv.load(AtomicOrdering::SeqCst) {
+                        break;
+                    }
+                }
+            });
+
+            let mut all_files = initial_files;
+            while let Ok(path) = rx.recv_timeout(Duration::from_millis(BATCH_IDLE_MS)) {
+                all_files.push(path);
+            }
+
+            accepting.store(false, AtomicOrdering::SeqCst);
+            wake_pipe_server();
+            let _ = listener.join();
+            while let Ok(path) = rx.try_recv() {
+                all_files.push(path);
+            }
+
+            return convert_and_write(&all_files, None);
         }
-
-        stop.store(true, AtomicOrdering::Relaxed);
-        wake_pipe_server();
-        let _ = listener.join();
-        drop(_mutex_guard);
-
-        convert_and_write(&all_files, None)
     }
 }
 
