@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use std::cmp::Ordering;
 use std::env;
 use std::fs::{self, File};
@@ -142,6 +144,18 @@ enum SpanKind {
 struct LinkBuf {
     href: String,
     label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    Convert {
+        files: Vec<PathBuf>,
+        out_path: Option<PathBuf>,
+        from_shell: bool,
+    },
+    SetupMenuDialog,
+    InstallMenu,
+    UninstallMenu,
 }
 
 fn has_class(classes: &str, target: &str) -> bool {
@@ -314,6 +328,13 @@ fn push_unique_media(list: &mut Vec<MediaItem>, item: MediaItem) {
     }
 }
 
+fn is_service_link_placeholder(text: &str) -> bool {
+    matches!(
+        clean_inline_ws(text).to_ascii_lowercase().as_str(),
+        "this message" | "это сообщение"
+    )
+}
+
 fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut cur: Option<Message> = None;
@@ -334,6 +355,7 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
                 let is_span = tag.name.eq_ignore_ascii_case(b"span");
                 let is_br = tag.name.eq_ignore_ascii_case(b"br");
                 let is_a = tag.name.eq_ignore_ascii_case(b"a");
+                let is_img = tag.name.eq_ignore_ascii_case(b"img");
 
                 if cur.is_none() {
                     if is_div {
@@ -352,6 +374,12 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
                                 });
                                 div_stack.clear();
                                 span_stack.clear();
+                                cur_author_buf.clear();
+                                cur_fwd_author_buf.clear();
+                                cur_media = None;
+                                cur_reaction = None;
+                                cur_link = None;
+                                cur_service_link_id = None;
                                 div_stack.push(DivKind::MsgRoot);
                             }
                         }
@@ -359,11 +387,28 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
                     continue;
                 }
 
-                let msg = cur.as_mut().unwrap();
+                let Some(msg) = cur.as_mut() else {
+                    continue;
+                };
                 let in_forwarded = div_stack.contains(&DivKind::ForwardedBody);
                 let in_text = div_stack.last() == Some(&DivKind::Text);
                 let in_service_body = div_stack.last() == Some(&DivKind::ServiceBody);
                 let in_reply_to = div_stack.last() == Some(&DivKind::ReplyTo);
+
+                if is_img {
+                    if span_stack.last() == Some(&SpanKind::Emoji) {
+                        if let Some(r) = cur_reaction.as_mut() {
+                            if r.emoji.trim().is_empty() {
+                                if let Some(alt) = attr_str(&tag, b"alt")
+                                    .or_else(|| attr_str(&tag, b"title"))
+                                {
+                                    push_html_text(&mut r.emoji, &alt);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
 
                 if is_br {
                     if let Some(link) = cur_link.as_mut() {
@@ -544,10 +589,9 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
             }
 
             Token::EndTag(tag) => {
-                if cur.is_none() {
+                let Some(msg) = cur.as_mut() else {
                     continue;
-                }
-                let msg = cur.as_mut().unwrap();
+                };
                 let in_forwarded = div_stack.contains(&DivKind::ForwardedBody);
 
                 if tag.name.eq_ignore_ascii_case(b"a") {
@@ -571,8 +615,8 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
                         } else {
                             msg.text.push_str(&rendered);
                         }
-                    } else if cur_service_link_id.take().is_some() {
-                        // Вместо "this message" уже подставили "#ID" на токене текста/закрытия
+                    } else {
+                        cur_service_link_id = None;
                     }
                     continue;
                 }
@@ -626,16 +670,17 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
                                 }
                             }
                             DivKind::MsgRoot => {
-                                let mut finished = cur.take().unwrap();
-                                finished.text = clean_multiline_text(&finished.text);
-                                if let Some(fwd) = finished.forwarded.as_mut() {
-                                    fwd.text = clean_multiline_text(&fwd.text);
-                                }
-                                // Отрицательные ID (message-1, message-2) — разделители дат, пропускаем
-                                let is_date_divider =
-                                    finished.is_service && finished.id.is_some_and(|id| id < 0);
-                                if !is_date_divider {
-                                    messages.push(finished);
+                                if let Some(mut finished) = cur.take() {
+                                    finished.text = clean_multiline_text(&finished.text);
+                                    if let Some(fwd) = finished.forwarded.as_mut() {
+                                        fwd.text = clean_multiline_text(&fwd.text);
+                                    }
+                                    // Отрицательные ID (message-1, message-2) — разделители дат, пропускаем
+                                    let is_date_divider =
+                                        finished.is_service && finished.id.is_some_and(|id| id < 0);
+                                    if !is_date_divider {
+                                        messages.push(finished);
+                                    }
                                 }
                             }
                             _ => {}
@@ -671,7 +716,7 @@ fn parse_html(html: &str, file_idx: usize) -> Vec<Message> {
                 match div_stack.last().copied() {
                     Some(DivKind::ServiceBody) => {
                         if let Some(target_id) = cur_service_link_id {
-                            if clean_inline_ws(&text) == "this message" {
+                            if is_service_link_placeholder(&text) {
                                 msg.text.push_str(&format!("#{target_id}"));
                                 cur_service_link_id = None;
                                 continue;
@@ -771,7 +816,7 @@ fn trim_leading_zeros(s: &[u8]) -> &[u8] {
 fn file_name_cmp(a: &Path, b: &Path) -> Ordering {
     let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    natural_cmp(na, nb)
+    natural_cmp(na, nb).then_with(|| a.as_os_str().cmp(b.as_os_str()))
 }
 
 fn build_snippet(m: &Message) -> String {
@@ -829,46 +874,39 @@ fn format_reactions(reactions: &[Reaction]) -> String {
     format!("[Реакции: {}]", parts.join("; "))
 }
 
-fn process_files(paths: &[PathBuf]) -> (Vec<Message>, Vec<(String, Result<usize, String>)>) {
+fn process_files(paths: &[PathBuf]) -> Result<Vec<Message>, String> {
     let mut sorted = paths.to_vec();
     sorted.sort_by(|a, b| file_name_cmp(a, b));
+    sorted.dedup();
 
-    let parsed: Vec<(String, Result<Vec<Message>, String>)> = sorted
+    let parsed: Vec<(PathBuf, Result<Vec<Message>, String>)> = sorted
         .par_iter()
         .enumerate()
-        .map(|(file_idx, path)| {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown.html")
-                .to_string();
-            match fs::read(path) {
-                Ok(bytes) => {
-                    let html = String::from_utf8_lossy(&bytes);
-                    (name, Ok(parse_html(&html, file_idx)))
-                }
-                Err(err) => (name, Err(err.to_string())),
+        .map(|(file_idx, path)| match fs::read(path) {
+            Ok(bytes) => {
+                let html = String::from_utf8_lossy(&bytes);
+                (path.clone(), Ok(parse_html(&html, file_idx)))
             }
+            Err(err) => (path.clone(), Err(err.to_string())),
         })
         .collect();
 
-    let mut report = Vec::with_capacity(parsed.len());
+    let mut errors = Vec::new();
     let mut all = Vec::new();
 
-    for (name, res) in parsed {
+    for (path, res) in parsed {
         match res {
-            Ok(msgs) => {
-                report.push((name, Ok(msgs.len())));
-                all.extend(msgs);
-            }
-            Err(err) => {
-                report.push((name, Err(err)));
-            }
+            Ok(msgs) => all.extend(msgs),
+            Err(err) => errors.push(format!("{}: {err}", path.display())),
         }
     }
 
+    if !errors.is_empty() {
+        return Err(format!("Не удалось прочитать файлы:\n{}", errors.join("\n")));
+    }
+
     // Последовательная сшивка: author (в т.ч. на стыке файлов),
-    // forwarded author для joined-пересылок, дата для сервисных без даты, дедупликация.
+    // forwarded author для joined-пересылок, дата для сообщений без даты, дедупликация.
     let mut last_author = String::new();
     let mut last_fwd_author: Option<String> = None;
     let mut last_ts: Option<u64> = None;
@@ -924,10 +962,13 @@ fn process_files(paths: &[PathBuf]) -> (Vec<Message>, Vec<(String, Result<usize,
         }
 
         if m.sort_ts.is_none() {
-            continue;
+            m.sort_ts = last_ts;
+            m.date_display = last_date_display.clone();
+            m.inferred_date = !last_date_display.is_empty();
+        } else {
+            last_ts = m.sort_ts;
+            last_date_display = m.date_display.clone();
         }
-        last_ts = m.sort_ts;
-        last_date_display = m.date_display.clone();
 
         let has_content = !m.text.is_empty() || !m.media.is_empty() || m.forwarded.is_some();
         if has_content {
@@ -938,7 +979,7 @@ fn process_files(paths: &[PathBuf]) -> (Vec<Message>, Vec<(String, Result<usize,
     // Стабильная сортировка сохраняет точный порядок в пределах одной секунды
     unique.sort_by_key(|m| (m.sort_ts.unwrap_or(0), m.file_idx, m.msg_idx));
 
-    (unique, report)
+    Ok(unique)
 }
 
 fn format_messages(messages: &[Message], out: &mut impl Write) -> io::Result<()> {
@@ -1050,82 +1091,686 @@ fn format_messages(messages: &[Message], out: &mut impl Write) -> io::Result<()>
     Ok(())
 }
 
-fn main() {
-    let mut args = env::args_os().skip(1);
+fn is_html_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+fn default_output_path(files: &[PathBuf]) -> PathBuf {
+    let mut sorted = files.to_vec();
+    sorted.sort_by(|a, b| file_name_cmp(a, b));
+    if let Some(parent) = sorted.first().and_then(|p| p.parent()) {
+        if !parent.as_os_str().is_empty() {
+            return parent.join(DEFAULT_OUTPUT);
+        }
+    }
+    PathBuf::from(DEFAULT_OUTPUT)
+}
+
+fn parse_args<I, S>(raw_args: I) -> Result<Action, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut args = raw_args.into_iter().peekable();
+    if args.peek().is_none() {
+        return Ok(Action::SetupMenuDialog);
+    }
+
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut out_path = PathBuf::from(DEFAULT_OUTPUT);
-    let mut pause = true;
+    let mut out_path: Option<PathBuf> = None;
+    let mut from_shell = false;
 
     while let Some(arg) = args.next() {
-        let s = arg.to_string_lossy();
-        if s == "--no-pause" {
-            pause = false;
-        } else if s == "-o" || s == "--out" {
-            if let Some(p) = args.next() {
-                out_path = PathBuf::from(p);
-            } else {
-                eprintln!("Ошибка: после {s} нужно указать путь к выходному файлу.");
-                std::process::exit(2);
+        let os = arg.as_ref();
+        let s = os.to_string_lossy();
+        match s.as_ref() {
+            "--no-pause" | "--quiet" => {}
+            "--shell" => from_shell = true,
+            "--install-menu" => return Ok(Action::InstallMenu),
+            "--uninstall-menu" => return Ok(Action::UninstallMenu),
+            "-o" | "--out" => {
+                let Some(next) = args.next() else {
+                    return Err(format!("После {s} нужно указать путь к выходному файлу."));
+                };
+                out_path = Some(PathBuf::from(next.as_ref()));
             }
-        } else {
-            let p = PathBuf::from(&arg);
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
-            {
+            _ if s.starts_with('-') => {
+                return Err(format!("Неизвестный параметр: {s}"));
+            }
+            _ => {
+                let p = PathBuf::from(os);
+                if !is_html_file(&p) {
+                    return Err(format!(
+                        "Поддерживаются только .html и .htm файлы: {}",
+                        p.display()
+                    ));
+                }
                 files.push(p);
             }
         }
     }
 
     if files.is_empty() {
-        println!(
-            "Перетащите HTML-файлы Telegram-экспорта на .exe\n\
-             или запустите: tg_html2txt.exe [--no-pause] [-o out.txt] messages*.html"
-        );
-    } else {
-        let (messages, report) = process_files(&files);
-        for (name, res) in report {
-            match res {
-                Ok(n) => println!("  ✓ {name}  (+{n})"),
-                Err(e) => println!("  ✗ {name}: {e}"),
-            }
-        }
+        return Err("Не передано ни одного HTML-файла.".to_string());
+    }
 
-        if messages.is_empty() {
-            println!("Нет сообщений для записи.");
-        } else {
-            match File::create(&out_path) {
-                Ok(file) => {
-                    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-                    if let Err(err) = format_messages(&messages, &mut writer) {
-                        eprintln!("Ошибка записи: {err}");
-                    } else if let Err(err) = writer.flush() {
-                        eprintln!("Ошибка сброса буфера: {err}");
-                    } else {
-                        println!(
-                            "\n  Итого: {} сообщений → {}",
-                            messages.len(),
-                            out_path.display()
-                        );
-                    }
+    Ok(Action::Convert {
+        files,
+        out_path,
+        from_shell,
+    })
+}
+
+fn convert_and_write(files: &[PathBuf], out_path: Option<&Path>) -> Result<(), String> {
+    if files.is_empty() {
+        return Err("Список входных файлов пуст.".to_string());
+    }
+    for p in files {
+        if !p.exists() {
+            return Err(format!("Файл не найден: {}", p.display()));
+        }
+    }
+
+    let messages = process_files(files)?;
+    if messages.is_empty() {
+        return Err(
+            "В выбранных HTML-файлах не найдено сообщений Telegram (проверьте формат экспорта)."
+                .to_string(),
+        );
+    }
+
+    let target = out_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_output_path(files));
+
+    let file = File::create(&target)
+        .map_err(|e| format!("Не удалось создать {}: {e}", target.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    format_messages(&messages, &mut writer)
+        .map_err(|e| format!("Ошибка записи в {}: {e}", target.display()))?;
+    writer
+        .flush()
+        .map_err(|e| format!("Ошибка сброса буфера для {}: {e}", target.display()))?;
+
+    Ok(())
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::Duration;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+    const IDYES: i32 = 6;
+
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+
+    const MUTEX_NAME: &str = "Local\\tg_html2txt_shell_batch_v1";
+    const PIPE_NAME: &str = "\\\\.\\pipe\\tg_html2txt_shell_batch_v1";
+    const BATCH_IDLE_MS: u64 = 450;
+
+    const VERB_KEYS: [&str; 2] = [
+        "Software\\Classes\\SystemFileAssociations\\.html\\shell\\tg_html2txt",
+        "Software\\Classes\\SystemFileAssociations\\.htm\\shell\\tg_html2txt",
+    ];
+    const EXPLORER_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer";
+    const MENU_LABEL: &str = "Конвертировать в TG_Messages.txt";
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            sec: *const c_void,
+            result: *mut isize,
+            disp: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *const u32,
+            dw_type: *mut u32,
+            data: *mut u8,
+            cb_data: *mut u32,
+        ) -> i32;
+        fn RegDeleteTreeW(hkey: isize, subkey: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(sec: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_buf: u32,
+            in_buf: u32,
+            default_timeout: u32,
+            sec: *const c_void,
+        ) -> isize;
+        fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(pipe: isize) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *const c_void,
+            disp: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
+        fn ReadFile(
+            file: isize,
+            buf: *mut u8,
+            to_read: u32,
+            read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            file: isize,
+            buf: *const u8,
+            to_write: u32,
+            written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn FlushFileBuffers(file: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct HandleGuard(isize);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
                 }
-                Err(err) => eprintln!("Не удалось создать {}: {err}", out_path.display()),
             }
         }
     }
 
-    if pause {
-        print!("\nEnter для выхода...");
-        let _ = io::stdout().flush();
-        let mut buf = String::new();
-        let _ = io::stdin().read_line(&mut buf);
+    struct RegKeyGuard(isize);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn show_error(msg: &str) {
+        let text = to_wide(msg);
+        let title = to_wide("tg_html2txt — Ошибка");
+        unsafe {
+            MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+
+    fn show_info(msg: &str) {
+        let text = to_wide(msg);
+        let title = to_wide("tg_html2txt");
+        unsafe {
+            MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+
+    fn ask_yes_no(msg: &str) -> bool {
+        let text = to_wide(msg);
+        let title = to_wide("tg_html2txt — Настройка контекстного меню");
+        let res = unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
+        res == IDYES
+    }
+
+    fn reg_set_sz(hkey: isize, name: Option<&str>, value: &str) -> Result<(), String> {
+        let name_w = name.map(to_wide);
+        let name_ptr = name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        let val_w = to_wide(value);
+        let bytes = (val_w.len() * 2) as u32;
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_ptr,
+                0,
+                REG_SZ,
+                val_w.as_ptr() as *const u8,
+                bytes,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("Ошибка записи в реестр (код {rc})."));
+        }
+        Ok(())
+    }
+
+    fn reg_create_key(subkey: &str) -> Result<RegKeyGuard, String> {
+        let sub_w = to_wide(subkey);
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("Не удалось открыть/создать ключ реестра {subkey} (код {rc})."));
+        }
+        Ok(RegKeyGuard(hkey))
+    }
+
+    fn is_menu_installed() -> bool {
+        let sub_w = to_wide(VERB_KEYS[0]);
+        let mut hkey: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc == ERROR_SUCCESS {
+            let _guard = RegKeyGuard(hkey);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_multi_select_limit() -> Result<(), String> {
+        let exp_w = to_wide(EXPLORER_KEY);
+        let val_w = to_wide("MultipleInvokePromptMinimum");
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                exp_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_READ | KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("Не удалось открыть настройки Explorer (код {rc})."));
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let mut current: u32 = 0;
+        let mut size: u32 = 4;
+        let mut ty: u32 = 0;
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                &mut current as *mut u32 as *mut u8,
+                &mut size,
+            )
+        };
+
+        if qrc != ERROR_SUCCESS || ty != REG_DWORD || current < 10_000 {
+            let new_val: u32 = 10_000;
+            let src = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_DWORD,
+                    &new_val as *const u32 as *const u8,
+                    4,
+                )
+            };
+            if src != ERROR_SUCCESS {
+                return Err(format!("Не удалось обновить MultipleInvokePromptMinimum (код {src})."));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn install_menu() -> Result<(), String> {
+        let exe = env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к .exe: {e}"))?;
+        let exe_str = exe.to_string_lossy();
+        let icon_val = format!("\"{exe_str}\",0");
+        let cmd_val = format!("\"{exe_str}\" --shell \"%1\"");
+
+        for verb_key in VERB_KEYS {
+            let verb_h = reg_create_key(verb_key)?;
+            reg_set_sz(verb_h.0, None, MENU_LABEL)?;
+            reg_set_sz(verb_h.0, Some("Icon"), &icon_val)?;
+            reg_set_sz(verb_h.0, Some("MultiSelectModel"), "Player")?;
+
+            let cmd_key = format!("{verb_key}\\command");
+            let cmd_h = reg_create_key(&cmd_key)?;
+            reg_set_sz(cmd_h.0, None, &cmd_val)?;
+        }
+
+        ensure_multi_select_limit()?;
+        Ok(())
+    }
+
+    pub fn uninstall_menu() -> Result<(), String> {
+        for verb_key in VERB_KEYS {
+            let sub_w = to_wide(verb_key);
+            let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr()) };
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                return Err(format!("Не удалось удалить ключ {verb_key} (код {rc})."));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_setup_dialog() -> Result<(), String> {
+        if is_menu_installed() {
+            if ask_yes_no(
+                "Пункт «Конвертировать в TG_Messages.txt» уже добавлен в контекстное меню (.html / .htm).\n\nУдалить его?",
+            ) {
+                uninstall_menu()?;
+                show_info("Пункт удалён из контекстного меню.");
+            }
+        } else if ask_yes_no(
+            "Добавить пункт «Конвертировать в TG_Messages.txt» в контекстное меню Windows для .html и .htm файлов?\n\nМожно будет выделять от 1 до сотен файлов, нажимать ПКМ и получать TG_Messages.txt рядом с ними.",
+        ) {
+            install_menu()?;
+            show_info(
+                "Готово! Пункт добавлен в контекстное меню.\n\nВыделите один или несколько .html/.htm файлов, нажмите ПКМ (на Windows 11 — «Показать дополнительные параметры», если не видно сразу) и выберите «Конвертировать в TG_Messages.txt».",
+            );
+        }
+        Ok(())
+    }
+
+    fn send_paths_to_existing_pipe(paths: &[PathBuf]) -> bool {
+        let pipe_w = to_wide(PIPE_NAME);
+        let mut payload = String::new();
+        for p in paths {
+            payload.push_str(&p.to_string_lossy());
+            payload.push('\n');
+        }
+        let bytes = payload.as_bytes();
+
+        for _ in 0..80 {
+            let handle = unsafe {
+                CreateFileW(
+                    pipe_w.as_ptr(),
+                    GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                let _guard = HandleGuard(handle);
+                let mut written: u32 = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        handle,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    )
+                };
+                unsafe {
+                    FlushFileBuffers(handle);
+                }
+                return ok != 0 && written as usize == bytes.len();
+            }
+
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY {
+                unsafe {
+                    WaitNamedPipeW(pipe_w.as_ptr(), 150);
+                }
+            } else {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        false
+    }
+
+    fn read_pipe_lines(pipe: isize, tx: &mpsc::Sender<PathBuf>) {
+        let mut buf = [0u8; 4096];
+        let mut acc = Vec::new();
+        loop {
+            let mut read: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    pipe,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                break;
+            }
+            acc.extend_from_slice(&buf[..read as usize]);
+        }
+        let text = String::from_utf8_lossy(&acc);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let _ = tx.send(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    fn wake_pipe_server() {
+        let pipe_w = to_wide(PIPE_NAME);
+        let handle = unsafe {
+            CreateFileW(
+                pipe_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            let _guard = HandleGuard(handle);
+        }
+    }
+
+    /// Собирает файлы от всех параллельно запущенных Explorer-процессов в одну пачку.
+    pub fn run_shell_batch(initial_files: Vec<PathBuf>) -> Result<(), String> {
+        let mutex_w = to_wide(MUTEX_NAME);
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr()) };
+        if mutex == 0 {
+            return convert_and_write(&initial_files, None);
+        }
+        let _mutex_guard = HandleGuard(mutex);
+
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if send_paths_to_existing_pipe(&initial_files) {
+                return Ok(());
+            }
+            // Fallback: если основной процесс уже завершил приём, обрабатываем сами
+            return convert_and_write(&initial_files, None);
+        }
+
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let listener = thread::spawn(move || {
+            let pipe_w = to_wide(PIPE_NAME);
+            while !stop_flag.load(AtomicOrdering::Relaxed) {
+                let pipe = unsafe {
+                    CreateNamedPipeW(
+                        pipe_w.as_ptr(),
+                        PIPE_ACCESS_INBOUND,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_UNLIMITED_INSTANCES,
+                        0,
+                        64 * 1024,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if pipe == INVALID_HANDLE_VALUE {
+                    break;
+                }
+                let _pipe_guard = HandleGuard(pipe);
+                let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
+                    || unsafe { GetLastError() } == 535; // ERROR_PIPE_CONNECTED
+                if connected && !stop_flag.load(AtomicOrdering::Relaxed) {
+                    read_pipe_lines(pipe, &tx);
+                }
+                unsafe {
+                    DisconnectNamedPipe(pipe);
+                }
+            }
+        });
+
+        let mut all_files = initial_files;
+        while let Ok(path) = rx.recv_timeout(Duration::from_millis(BATCH_IDLE_MS)) {
+            all_files.push(path);
+        }
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        wake_pipe_server();
+        let _ = listener.join();
+        drop(_mutex_guard);
+
+        convert_and_write(&all_files, None)
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use super::*;
+
+    pub fn show_error(msg: &str) {
+        eprintln!("Ошибка: {msg}");
+    }
+
+    pub fn install_menu() -> Result<(), String> {
+        Err("Контекстное меню поддерживается только на Windows.".to_string())
+    }
+
+    pub fn uninstall_menu() -> Result<(), String> {
+        Err("Контекстное меню поддерживается только на Windows.".to_string())
+    }
+
+    pub fn run_setup_dialog() -> Result<(), String> {
+        Err("Настройка контекстного меню доступна только на Windows.".to_string())
+    }
+
+    pub fn run_shell_batch(initial_files: Vec<PathBuf>) -> Result<(), String> {
+        convert_and_write(&initial_files, None)
+    }
+}
+
+fn run() -> Result<(), String> {
+    let action = parse_args(env::args_os().skip(1))?;
+    match action {
+        Action::SetupMenuDialog => platform::run_setup_dialog(),
+        Action::InstallMenu => platform::install_menu(),
+        Action::UninstallMenu => platform::uninstall_menu(),
+        Action::Convert {
+            files,
+            out_path,
+            from_shell,
+        } => {
+            if from_shell && out_path.is_none() {
+                platform::run_shell_batch(files)
+            } else {
+                convert_and_write(&files, out_path.as_deref())
+            }
+        }
+    }
+}
+
+fn main() {
+    if let Err(err) = run() {
+        platform::show_error(&err);
+        std::process::exit(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("tg_html2txt_test_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn natural_sort_handles_messages_files() {
@@ -1259,5 +1904,111 @@ mod tests {
         assert!(text.contains("  [Файл: Zapret2Setup.exe (51.1 MB)]"));
         assert!(text.contains("  Скачать https://example.com"));
         assert!(text.contains("#139278 [~28.12.2025 23:38:27] System: Murray Bauman pinned #130188"));
+    }
+
+    #[test]
+    fn parses_custom_emoji_img_and_russian_service_link() {
+        let html = r##"
+        <div class="history">
+          <div class="message default clearfix" id="message10">
+            <div class="body">
+              <div class="pull_right date details" title="01.01.2026 12:00:00 UTC+03:00">12:00</div>
+              <div class="from_name">User</div>
+              <div class="text">Тест</div>
+              <span class="reactions">
+                <span class="reaction">
+                  <span class="emoji"><img src="emoji.webp" alt="🔥"></span>
+                </span>
+              </span>
+            </div>
+          </div>
+          <div class="message service" id="message11">
+            <div class="body details">
+              User закрепил <a href="#go_to_message10">это сообщение</a>
+            </div>
+          </div>
+        </div>
+        "##;
+
+        let msgs = parse_html(html, 0);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].reactions.len(), 1);
+        assert_eq!(msgs[0].reactions[0].emoji, "🔥");
+        assert_eq!(msgs[1].text, "User закрепил #10");
+    }
+
+    #[test]
+    fn keeps_message_without_date_instead_of_dropping() {
+        let dir = make_temp_dir("no_date");
+        let file = dir.join("messages.html");
+        fs::write(
+            &file,
+            r#"<div class="history">
+                <div class="message default clearfix" id="message1">
+                    <div class="body">
+                        <div class="from_name">Alice</div>
+                        <div class="text">Сообщение без даты</div>
+                    </div>
+                </div>
+            </div>"#,
+        )
+        .unwrap();
+
+        let msgs = process_files(&[file]).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Сообщение без даты");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_and_error_handling() {
+        assert_eq!(parse_args(Vec::<&str>::new()), Ok(Action::SetupMenuDialog));
+        assert_eq!(parse_args(["--install-menu"]), Ok(Action::InstallMenu));
+        assert_eq!(parse_args(["--uninstall-menu"]), Ok(Action::UninstallMenu));
+        assert!(parse_args(["--unknown-flag"]).is_err());
+        assert!(parse_args(["-o"]).is_err());
+        assert!(parse_args(["notes.txt"]).is_err());
+
+        let parsed = parse_args(["--shell", "C:\\chat\\messages2.html", "C:\\chat\\messages.html"])
+            .unwrap();
+        assert_eq!(
+            parsed,
+            Action::Convert {
+                files: vec![
+                    PathBuf::from("C:\\chat\\messages2.html"),
+                    PathBuf::from("C:\\chat\\messages.html"),
+                ],
+                out_path: None,
+                from_shell: true,
+            }
+        );
+    }
+
+    #[test]
+    fn writes_output_next_to_first_input_file_and_errors_on_missing() {
+        let dir = make_temp_dir("output_next");
+        let missing = dir.join("missing.html");
+        assert!(convert_and_write(&[missing], None).is_err());
+
+        let f1 = dir.join("messages2.html");
+        let f2 = dir.join("messages.html");
+        fs::write(
+            &f2,
+            r#"<div class="history"><div class="message default" id="message1"><div class="body"><div class="date" title="01.01.2026 10:00:00">10:00</div><div class="from_name">A</div><div class="text">Первый</div></div></div></div>"#,
+        )
+        .unwrap();
+        fs::write(
+            &f1,
+            r#"<div class="history"><div class="message default" id="message2"><div class="body"><div class="date" title="01.01.2026 10:01:00">10:01</div><div class="from_name">B</div><div class="text">Второй</div></div></div></div>"#,
+        )
+        .unwrap();
+
+        convert_and_write(&[f1, f2], None).unwrap();
+        let out_file = dir.join(DEFAULT_OUTPUT);
+        assert!(out_file.exists());
+        let content = fs::read_to_string(&out_file).unwrap();
+        assert!(content.contains("Первый"));
+        assert!(content.contains("Второй"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
