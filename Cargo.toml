@@ -1,0 +1,14 @@
+[package]
+name = "tg_html2txt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+html5gum = "0.9"
+rayon = "1.12"
+rustc-hash = "2.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
