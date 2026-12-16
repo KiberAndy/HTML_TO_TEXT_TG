@@ -1097,6 +1097,61 @@ fn is_html_file(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
 }
 
+fn is_tg_messages_chunk(p: &Path) -> bool {
+    if !is_html_file(p) {
+        return false;
+    }
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    let Some(tail) = lower.strip_prefix("messages") else {
+        return false;
+    };
+    tail.is_empty() || tail.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Собирает все HTML-файлы чата из папки, в которой лежит `anchor`.
+/// Если `anchor` — стандартный `messages*.html`, берёт только `messages*.html` (чтобы не цеплять посторонние страницы);
+/// иначе — все `.html`/`.htm` файлы в этой папке.
+fn collect_dir_html_files(anchor: &Path) -> Result<Vec<PathBuf>, String> {
+    if !anchor.exists() {
+        return Err(format!("Файл не найден: {}", anchor.display()));
+    }
+    let dir = anchor
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let only_messages_chunks = is_tg_messages_chunk(anchor);
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Не удалось прочитать папку {}: {e}", dir.display()))?;
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Ошибка чтения папки {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let matches = if only_messages_chunks {
+            is_tg_messages_chunk(&path)
+        } else {
+            is_html_file(&path)
+        };
+        if matches {
+            files.push(path);
+        }
+    }
+
+    if files.is_empty() {
+        files.push(anchor.to_path_buf());
+    }
+    files.sort_by(|a, b| file_name_cmp(a, b));
+    files.dedup();
+    Ok(files)
+}
+
 fn default_output_path(files: &[PathBuf]) -> PathBuf {
     let mut sorted = files.to_vec();
     sorted.sort_by(|a, b| file_name_cmp(a, b));
@@ -1201,10 +1256,6 @@ fn convert_and_write(files: &[PathBuf], out_path: Option<&Path>) -> Result<(), S
 mod platform {
     use super::*;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-    use std::sync::{mpsc, Arc};
-    use std::thread;
-    use std::time::Duration;
 
     const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
@@ -1222,26 +1273,8 @@ mod platform {
     const IDYES: i32 = 6;
 
     const INVALID_HANDLE_VALUE: isize = -1;
-    const ERROR_ALREADY_EXISTS: u32 = 183;
-    const ERROR_PIPE_BUSY: u32 = 231;
-    const ERROR_PIPE_CONNECTED: u32 = 535;
-    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
-    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
-    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
-    const PIPE_WAIT: u32 = 0x0000_0000;
-    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const OPEN_EXISTING: u32 = 3;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
-    const INFINITE: u32 = 0xFFFF_FFFF;
-
-    const MUTEX_NAME: &str = "Local\\tg_html2txt_shell_batch_v2";
-    const PIPE_NAME: &str = "\\\\.\\pipe\\tg_html2txt_shell_batch_v2";
-    const BATCH_IDLE_MS: u64 = 1500;
-    const ACK_OK: u8 = b'K';
-    const ACK_RETRY: u8 = b'R';
 
     const VERB_KEYS: [&str; 2] = [
         "Software\\Classes\\SystemFileAssociations\\.html\\shell\\tg_html2txt",
@@ -1300,60 +1333,11 @@ mod platform {
         fn CreateMutexW(sec: *const c_void, initial_owner: i32, name: *const u16) -> isize;
         fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
         fn ReleaseMutex(handle: isize) -> i32;
-        fn GetLastError() -> u32;
         fn CloseHandle(handle: isize) -> i32;
-        fn CreateNamedPipeW(
-            name: *const u16,
-            open_mode: u32,
-            pipe_mode: u32,
-            max_instances: u32,
-            out_buf: u32,
-            in_buf: u32,
-            default_timeout: u32,
-            sec: *const c_void,
-        ) -> isize;
-        fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
-        fn DisconnectNamedPipe(pipe: isize) -> i32;
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            sec: *const c_void,
-            disp: u32,
-            flags: u32,
-            template: isize,
-        ) -> isize;
-        fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
-        fn ReadFile(
-            file: isize,
-            buf: *mut u8,
-            to_read: u32,
-            read: *mut u32,
-            overlapped: *mut c_void,
-        ) -> i32;
-        fn WriteFile(
-            file: isize,
-            buf: *const u8,
-            to_write: u32,
-            written: *mut u32,
-            overlapped: *mut c_void,
-        ) -> i32;
-        fn FlushFileBuffers(file: isize) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    struct HandleGuard(isize);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
     }
 
     struct MutexLockGuard {
@@ -1569,268 +1553,64 @@ mod platform {
                 show_info("Пункт удалён из контекстного меню.");
             }
         } else if ask_yes_no(
-            "Добавить пункт «Конвертировать в TG_Messages.txt» в контекстное меню Windows для .html и .htm файлов?\n\nМожно будет выделять от 1 до сотен файлов, нажимать ПКМ и получать TG_Messages.txt рядом с ними.",
+            "Добавить пункт «Конвертировать в TG_Messages.txt» в контекстное меню Windows для .html и .htm файлов?\n\nКликните ПКМ по любому .html/.htm файлу чата — программа сама соберёт все файлы экспорта в этой папке в правильном порядке и создаст TG_Messages.txt рядом.",
         ) {
             install_menu()?;
             show_info(
-                "Готово! Пункт добавлен в контекстное меню.\n\nВыделите один или несколько .html/.htm файлов, нажмите ПКМ (на Windows 11 — «Показать дополнительные параметры», если не видно сразу) и выберите «Конвертировать в TG_Messages.txt».",
+                "Готово! Пункт добавлен в контекстное меню.\n\nКликните ПКМ по любому .html/.htm файлу экспорта (на Windows 11 — «Показать дополнительные параметры», если не видно сразу) и выберите «Конвертировать в TG_Messages.txt».",
             );
         }
         Ok(())
     }
 
-    fn write_all_pipe(handle: isize, data: &[u8]) -> bool {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let mut written: u32 = 0;
-            let ok = unsafe {
-                WriteFile(
-                    handle,
-                    data[offset..].as_ptr(),
-                    (data.len() - offset) as u32,
-                    &mut written,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || written == 0 {
-                return false;
-            }
-            offset += written as usize;
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
         }
-        unsafe {
-            FlushFileBuffers(handle);
-        }
-        true
+        h
     }
 
-    fn read_exact_pipe(handle: isize, buf: &mut [u8]) -> bool {
-        let mut offset = 0usize;
-        while offset < buf.len() {
-            let mut read: u32 = 0;
-            let ok = unsafe {
-                ReadFile(
-                    handle,
-                    buf[offset..].as_mut_ptr(),
-                    (buf.len() - offset) as u32,
-                    &mut read,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || read == 0 {
-                return false;
-            }
-            offset += read as usize;
-        }
-        true
+    fn dir_mutex_name(anchor: &Path) -> String {
+        let dir = anchor
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let norm = canon.to_string_lossy().to_ascii_lowercase();
+        let hash = fnv1a_64(norm.as_bytes());
+        format!("Local\\tg_html2txt_dir_{hash:016x}")
     }
 
-    enum SendOutcome {
-        Accepted,
-        RetryLater,
-        NoServer,
-    }
+    /// Мгновенная сборка всей папки по клику ПКМ: первый процесс забирает мьютекс папки,
+    /// сам находит все файлы чата, парсит и пишет TG_Messages.txt за миллисекунды.
+    /// Лишние копии, запущенные Explorer при мультивыделении, сразу тихо выходят.
+    pub fn run_shell_folder(anchor_files: Vec<PathBuf>) -> Result<(), String> {
+        let anchor = anchor_files
+            .first()
+            .ok_or_else(|| "Не передан HTML-файл.".to_string())?;
 
-    fn send_paths_to_existing_pipe(paths: &[PathBuf]) -> SendOutcome {
-        let pipe_w = to_wide(PIPE_NAME);
-        let mut payload = String::new();
-        for p in paths {
-            payload.push_str(&p.to_string_lossy());
-            payload.push('\n');
-        }
-        let body = payload.as_bytes();
-        let len_bytes = (body.len() as u32).to_le_bytes();
-
-        for _ in 0..80 {
-            let handle = unsafe {
-                CreateFileW(
-                    pipe_w.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    0,
-                )
-            };
-            if handle != INVALID_HANDLE_VALUE {
-                let _guard = HandleGuard(handle);
-                if !write_all_pipe(handle, &len_bytes) || !write_all_pipe(handle, body) {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                let mut ack = [0u8; 1];
-                if read_exact_pipe(handle, &mut ack) {
-                    if ack[0] == ACK_OK {
-                        return SendOutcome::Accepted;
-                    }
-                    return SendOutcome::RetryLater;
-                }
-                return SendOutcome::RetryLater;
-            }
-
-            let err = unsafe { GetLastError() };
-            if err == ERROR_PIPE_BUSY {
-                unsafe {
-                    WaitNamedPipeW(pipe_w.as_ptr(), 150);
-                }
-            } else {
-                return SendOutcome::NoServer;
-            }
-        }
-        SendOutcome::RetryLater
-    }
-
-    fn wake_pipe_server() {
-        let pipe_w = to_wide(PIPE_NAME);
-        let handle = unsafe {
-            CreateFileW(
-                pipe_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                0,
-            )
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            let _guard = HandleGuard(handle);
-            let zero = 0u32.to_le_bytes();
-            let _ = write_all_pipe(handle, &zero);
-            let mut ack = [0u8; 1];
-            let _ = read_exact_pipe(handle, &mut ack);
-        }
-    }
-
-    /// Собирает файлы от всех параллельно запущенных Explorer-процессов в одну пачку.
-    /// Гарантия без потерь: клиент ждёт явный ACK ('K') от лидера;
-    /// при переходе лидера к записи клиент получает 'R', ждёт освобождения мьютекса
-    /// и не теряет свои файлы.
-    pub fn run_shell_batch(initial_files: Vec<PathBuf>) -> Result<(), String> {
-        let mutex_w = to_wide(MUTEX_NAME);
-
-        loop {
-            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr()) };
-            if mutex == 0 {
-                return convert_and_write(&initial_files, None);
-            }
-
+        let mutex_w = to_wide(&dir_mutex_name(anchor));
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr()) };
+        let _guard = if mutex != 0 {
             let wait = unsafe { WaitForSingleObject(mutex, 0) };
             if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
                 unsafe {
                     CloseHandle(mutex);
                 }
-                match send_paths_to_existing_pipe(&initial_files) {
-                    SendOutcome::Accepted => return Ok(()),
-                    SendOutcome::RetryLater | SendOutcome::NoServer => {
-                        // Лидер уже перешёл к записи или завершается — ждём мьютекс
-                        let wait_mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr()) };
-                        if wait_mutex != 0 {
-                            let w2 = unsafe { WaitForSingleObject(wait_mutex, INFINITE) };
-                            if w2 == WAIT_OBJECT_0 || w2 == WAIT_ABANDONED {
-                                unsafe {
-                                    ReleaseMutex(wait_mutex);
-                                }
-                            }
-                            unsafe {
-                                CloseHandle(wait_mutex);
-                            }
-                        }
-                        continue;
-                    }
-                }
+                return Ok(());
             }
-
-            let _mutex_guard = MutexLockGuard {
+            Some(MutexLockGuard {
                 handle: mutex,
                 owned: true,
-            };
+            })
+        } else {
+            None
+        };
 
-            let pipe_w = to_wide(PIPE_NAME);
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    pipe_w.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    PIPE_UNLIMITED_INSTANCES,
-                    4096,
-                    64 * 1024,
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if pipe == INVALID_HANDLE_VALUE {
-                return convert_and_write(&initial_files, None);
-            }
-
-            let (tx, rx) = mpsc::channel::<PathBuf>();
-            let accepting = Arc::new(AtomicBool::new(true));
-            let accepting_srv = Arc::clone(&accepting);
-
-            let listener = thread::spawn(move || {
-                let _pipe_guard = HandleGuard(pipe);
-                loop {
-                    let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
-                        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-                    if !connected {
-                        break;
-                    }
-
-                    let mut len_buf = [0u8; 4];
-                    if read_exact_pipe(pipe, &mut len_buf) {
-                        let len = u32::from_le_bytes(len_buf) as usize;
-                        if len == 0 {
-                            let _ = write_all_pipe(pipe, &[ACK_RETRY]);
-                            unsafe {
-                                DisconnectNamedPipe(pipe);
-                            }
-                            if !accepting_srv.load(AtomicOrdering::SeqCst) {
-                                break;
-                            }
-                            continue;
-                        }
-                        if len <= 4 * 1024 * 1024 {
-                            let mut data = vec![0u8; len];
-                            if read_exact_pipe(pipe, &mut data) {
-                                if accepting_srv.load(AtomicOrdering::SeqCst) {
-                                    let text = String::from_utf8_lossy(&data);
-                                    for line in text.lines() {
-                                        let trimmed = line.trim();
-                                        if !trimmed.is_empty() {
-                                            let _ = tx.send(PathBuf::from(trimmed));
-                                        }
-                                    }
-                                    let _ = write_all_pipe(pipe, &[ACK_OK]);
-                                } else {
-                                    let _ = write_all_pipe(pipe, &[ACK_RETRY]);
-                                }
-                            }
-                        }
-                    }
-
-                    unsafe {
-                        DisconnectNamedPipe(pipe);
-                    }
-                    if !accepting_srv.load(AtomicOrdering::SeqCst) {
-                        break;
-                    }
-                }
-            });
-
-            let mut all_files = initial_files;
-            while let Ok(path) = rx.recv_timeout(Duration::from_millis(BATCH_IDLE_MS)) {
-                all_files.push(path);
-            }
-
-            accepting.store(false, AtomicOrdering::SeqCst);
-            wake_pipe_server();
-            let _ = listener.join();
-            while let Ok(path) = rx.try_recv() {
-                all_files.push(path);
-            }
-
-            return convert_and_write(&all_files, None);
-        }
+        let all_files = collect_dir_html_files(anchor)?;
+        convert_and_write(&all_files, None)
     }
 }
 
@@ -1854,8 +1634,12 @@ mod platform {
         Err("Настройка контекстного меню доступна только на Windows.".to_string())
     }
 
-    pub fn run_shell_batch(initial_files: Vec<PathBuf>) -> Result<(), String> {
-        convert_and_write(&initial_files, None)
+    pub fn run_shell_folder(anchor_files: Vec<PathBuf>) -> Result<(), String> {
+        let anchor = anchor_files
+            .first()
+            .ok_or_else(|| "Не передан HTML-файл.".to_string())?;
+        let all_files = collect_dir_html_files(anchor)?;
+        convert_and_write(&all_files, None)
     }
 }
 
@@ -1871,7 +1655,7 @@ fn run() -> Result<(), String> {
             from_shell,
         } => {
             if from_shell && out_path.is_none() {
-                platform::run_shell_batch(files)
+                platform::run_shell_folder(files)
             } else {
                 convert_and_write(&files, out_path.as_deref())
             }
@@ -2138,6 +1922,37 @@ mod tests {
         let content = fs::read_to_string(&out_file).unwrap();
         assert!(content.contains("Первый"));
         assert!(content.contains("Второй"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collects_only_messages_chunks_in_natural_order_when_clicked_on_messages_html() {
+        let dir = make_temp_dir("collect_chunks");
+        let m1 = dir.join("messages.html");
+        let m2 = dir.join("messages2.html");
+        let m10 = dir.join("messages10.html");
+        let extra = dir.join("other_page.html");
+
+        fs::write(&m1, "").unwrap();
+        fs::write(&m2, "").unwrap();
+        fs::write(&m10, "").unwrap();
+        fs::write(&extra, "").unwrap();
+
+        let collected = collect_dir_html_files(&m2).unwrap();
+        assert_eq!(collected, vec![m1, m2, m10]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collects_all_html_when_clicked_on_custom_named_file() {
+        let dir = make_temp_dir("collect_custom");
+        let a = dir.join("part1.html");
+        let b = dir.join("part2.html");
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "").unwrap();
+
+        let collected = collect_dir_html_files(&a).unwrap();
+        assert_eq!(collected, vec![a, b]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
